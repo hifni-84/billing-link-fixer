@@ -281,30 +281,39 @@ export async function listUsers(): Promise<RadiusUser[]> {
   await ensurePaidColumn();
   await ensureNasColumn();
   await ensureDisabledColumn();
-  await closeStaleSessions();
   return query<RadiusUser>(
 
     `SELECT v.username, v.password, v.plan, v.batch, v.price, v.service, v.paid, v.nas, v.disabled,
             ${utc("v.created_at")} AS created_at,
             ${utc("v.first_login")} AS first_login,
             ${utc("v.expires_at")} AS expires_at,
-            (SELECT COUNT(*) FROM radacct a
-              WHERE a.username = v.username AND a.acctstoptime IS NULL
-                AND COALESCE(a.acctupdatetime, a.acctstarttime) > NOW() - INTERVAL 10 MINUTE
-            ) AS online,
-            (SELECT a2.callingstationid FROM radacct a2
-              WHERE a2.username = v.username AND a2.callingstationid <> ''
-              ORDER BY a2.acctstoptime IS NULL DESC,
-                       COALESCE(a2.acctupdatetime, a2.acctstarttime) DESC
-              LIMIT 1
-            ) AS mac,
-            (SELECT COALESCE(SUM(a3.acctinputoctets), 0) FROM radacct a3
-              WHERE a3.username = v.username
-            ) AS upload_bytes,
-            (SELECT COALESCE(SUM(a4.acctoutputoctets), 0) FROM radacct a4
-              WHERE a4.username = v.username
-            ) AS download_bytes
+            COALESCE(acct.online, 0) AS online,
+            acct.mac,
+            COALESCE(acct.upload_bytes, 0) AS upload_bytes,
+            COALESCE(acct.download_bytes, 0) AS download_bytes
        FROM billing_voucher v
+       LEFT JOIN (
+         SELECT a.username,
+                SUM(CASE
+                      WHEN a.acctstoptime IS NULL
+                       AND COALESCE(a.acctupdatetime, a.acctstarttime) > NOW() - INTERVAL 10 MINUTE
+                      THEN 1 ELSE 0
+                    END) AS online,
+                SUBSTRING_INDEX(
+                  GROUP_CONCAT(
+                    NULLIF(a.callingstationid, '')
+                    ORDER BY a.acctstoptime IS NULL DESC,
+                             COALESCE(a.acctupdatetime, a.acctstarttime) DESC
+                    SEPARATOR ','
+                  ),
+                  ',', 1
+                ) AS mac,
+                COALESCE(SUM(a.acctinputoctets), 0) AS upload_bytes,
+                COALESCE(SUM(a.acctoutputoctets), 0) AS download_bytes
+           FROM billing_voucher known
+           STRAIGHT_JOIN radacct a ON a.username = known.username
+          GROUP BY a.username
+       ) acct ON acct.username = v.username
       ORDER BY v.created_at DESC, v.username`,
   );
 }
